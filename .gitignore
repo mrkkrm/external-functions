@@ -36,6 +36,14 @@
 *.exe
 *.out
 *.app
+simulation
+sim_app
 
 # debug information files
 *.dwo
+
+# Python bytecode files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd

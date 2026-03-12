@@ -113,22 +113,41 @@ extern "C" {
             }
             std::cout << " " << std::endl;
 
-            instance->py_func_initialize = instance->py_module.attr(py_func_initialize);
-            instance->py_func_update     = instance->py_module.attr(py_func_update);
-            instance->py_func_finalize   = instance->py_module.attr(py_func_finalize);
-            instance->f_inputs           = inputs;
-            instance->f_outputs          = outputs;
-            instance->num_inputs         = num_inputs;
-            instance->num_outputs        = num_outputs;
-            instance->py_state_data      = instance->py_func_initialize(py_state_data);
+            // Check for optional initialize function, set to py::none() if not found
+            if (py::hasattr(instance->py_module, py_func_initialize)) {
+                instance->py_func_initialize = instance->py_module.attr(py_func_initialize);
+            } else {
+                instance->py_func_initialize = py::none();
+            }
+
+            // Check for optional finalize function, set to py::none() if not found
+            if (py::hasattr(instance->py_module, py_func_finalize)) {
+                instance->py_func_finalize = instance->py_module.attr(py_func_finalize);
+            } else {
+                instance->py_func_finalize = py::none();
+            }
+
+            instance->py_func_update = instance->py_module.attr(py_func_update);
+            instance->f_inputs       = inputs;
+            instance->f_outputs      = outputs;
+            instance->num_inputs     = num_inputs;
+            instance->num_outputs    = num_outputs;
+            instance->py_state_data  = instance->py_func_initialize.is_none() ? py::none() : instance->py_func_initialize(py_state_data);
 
             // Create numpy array wrappers around the Fortran data pointers with py::none() as base to prevent copying
             instance->np_inputs  = py::array_t<double>({num_inputs }, {sizeof(double)}, inputs,  py::none());
             instance->np_outputs = py::array_t<double>({num_outputs}, {sizeof(double)}, outputs, py::none());
 
-            instance->np_inputs.attr("flags").attr("writeable") = false;  // Protect inputs: make read-only (intent(in))
-            instance->np_outputs.mutable_unchecked<1>();                  // Ensure outputs are writable (intent(out))
+            // Ensure correct mutability for inputs and outputs
+            instance->np_inputs.attr("flags").attr("writeable") = false;
+            instance->np_outputs.mutable_unchecked<1>();
 
+            // TODO: Consider if CCP should do this or if user does this explicitly in Python init function.
+            // TODO: We should probably add np_inputs and np_outputs as arguments to the initialize function.
+            // Call the update function once during initialization to allow user to modify state based on initial inputs
+            // if (!instance->py_func_update.is_none()) instance->py_func_update(instance->py_state_data, instance->np_inputs, instance->np_outputs);
+
+            // Return the instance pointer as a void* handle to Fortran
             return static_cast<void*>(instance);
 
         } catch (py::error_already_set &e) {
@@ -144,13 +163,7 @@ extern "C" {
     int cpp_update_python(void* handle) {
         try {
             PythonComponent* instance = static_cast<PythonComponent*>(handle);
-
-            // Create fresh numpy array wrappers each time
-            // py::array_t<double> np_inputs ({instance->num_inputs }, {sizeof(double)}, instance->f_inputs,  py::none());
-            // py::array_t<double> np_outputs({instance->num_outputs}, {sizeof(double)}, instance->f_outputs, py::none());
-
-            // Call the update function
-            instance->py_func_update(instance->py_state_data, instance->np_inputs, instance->np_outputs);
+            if (!instance->py_func_update.is_none()) instance->py_func_update(instance->py_state_data, instance->np_inputs, instance->np_outputs);
             return 0;
         } catch (py::error_already_set &e) {
             std::cerr << "[PY-BRIDGE-CPP] PythonComponent Update Error: " << e.what() << std::endl;
@@ -162,7 +175,7 @@ extern "C" {
     int cpp_finalize_python(void* handle) {
         try {
             PythonComponent* instance = static_cast<PythonComponent*>(handle);
-            // instance->py_func_finalize(instance->py_state_data);
+            if (!instance->py_func_finalize.is_none()) instance->py_func_finalize(instance->py_state_data);
             delete instance;
             std::cout << "[PY-BRIDGE-CPP] Python finalized successfully." << std::endl;
             return 0;
