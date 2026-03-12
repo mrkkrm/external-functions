@@ -1,0 +1,109 @@
+#include <pybind11/embed.h>
+#include <pybind11/numpy.h>
+#include <iostream>
+#include <optional>
+#include <algorithm>
+
+namespace py = pybind11;
+
+// Global objects managed via optional to control destruction order
+static std::optional<py::scoped_interpreter> guard;
+static std::optional<py::object> python_update_function;
+static std::optional<py::object> python_state_object;
+
+extern "C" {
+
+    // ********************************************************
+    // Main interface functions to be called from Fortran
+    // ********************************************************
+
+    void initialize_python(const char* module_name) {
+        try {
+            if (!guard) guard.emplace();
+
+            py::module_ user_module = py::module_::import(module_name);
+            python_update_function = user_module.attr("update");
+            python_state_object = user_module.attr("initialize")();
+
+            std::cout << "[Bridge] Python initialized for module: " << module_name << std::endl;
+        } catch (py::error_already_set &e) {
+            std::cerr << "Python Initialization Error: " << e.what() << std::endl;
+            exit(1); // TODO: pass error status back to Fortran instead of exiting
+        }
+    }
+
+    void update_python(double* inputs, double* outputs, int ni, int no) {
+        try {
+            // Wrap pointers as views with py::none() as base to prevent copying
+            auto py_inputs = py::array_t<double>({ni}, {sizeof(double)}, inputs, py::none());
+            auto py_outputs = py::array_t<double>({no}, {sizeof(double)}, outputs, py::none());
+
+            // Trigger internal writeable flags
+            py_outputs.mutable_unchecked<1>();
+
+            // Call Python: state, inputs, outputs
+            (*python_update_function)(*python_state_object, py_inputs, py_outputs);
+
+        } catch (py::error_already_set &e) {
+            std::cerr << "Python Update Error: " << e.what() << std::endl;
+            exit(1); // TODO: pass error status back to Fortran instead of exiting
+        }
+    }
+
+    void finalize_python() {
+        try {
+            // 1. Clear Python objects while the interpreter is still alive
+            python_state_object.reset();
+            python_update_function.reset();
+
+            // 2. Shut down the interpreter
+            guard.reset();
+
+            std::cout << "[Bridge] Python finalized successfully." << std::endl;
+        } catch (py::error_already_set &e) {
+            std::cerr << "Finalize Error: " << e.what() << std::endl;
+            exit(1); // TODO: pass error status back to Fortran instead of exiting
+        }
+    }
+
+    // ********************************************************
+    // State packing/unpacking functions for checkpointing
+    // ********************************************************
+
+    int get_state_size() {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            py::bytes serialized = pickle.attr("dumps")(*python_state_object);
+            return static_cast<int>(py::len(serialized));
+        } catch (py::error_already_set &e) {
+            std::cerr << "Get State Size Error: " << e.what() << std::endl;
+            return -1;
+        }
+    }
+
+    void pack_state(char* buffer, int buffer_size) {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            py::bytes serialized = pickle.attr("dumps")(*python_state_object);
+
+            std::string temp = serialized;
+            size_t copy_size = std::min((size_t)buffer_size, temp.size());
+            std::memcpy(buffer, temp.data(), copy_size);
+        } catch (py::error_already_set &e) {
+            std::cerr << "Pack State Error: " << e.what() << std::endl;
+        }
+    }
+
+    void unpack_state(const char* buffer, int buffer_size) {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            py::bytes data(buffer, (size_t)buffer_size);
+
+            // Re-assign the state object from the loaded bytes
+            python_state_object = pickle.attr("loads")(data);
+        } catch (py::error_already_set &e) {
+            std::cerr << "Unpack State Error: " << e.what() << std::endl;
+        }
+    }
+
+}

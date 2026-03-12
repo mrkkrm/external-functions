@@ -1,0 +1,169 @@
+#include <pybind11/embed.h>
+#include <pybind11/numpy.h>
+#include <algorithm> // for std::min
+#include <iostream>
+
+namespace py = pybind11;
+
+// Global objects to persist across simulation lifetime
+static py::scoped_interpreter guard{};
+static py::object python_update_function;
+static py::object python_state_object;
+
+extern "C" {
+    void initialize_python(const char* module_name) {
+        try {
+            py::module_ user_module = py::module_::import(module_name);
+            python_update_function = user_module.attr("update");
+            python_state_object = user_module.attr("initialize")();
+        } catch (py::error_already_set &e) {
+            std::cerr << "Python Initialization Error: " << e.what() << std::endl;
+        }
+    }
+
+    void update_python(double* inputs, double* outputs, int ni, int no) {
+        try {
+            // 1. Wrap raw inputs pointer as a view to a NumPy array without copying.
+            auto py_inputs = py::array_t<double>(
+                {ni},               // shape
+                {sizeof(double)},   // strides
+                inputs,             // pointer
+                py::none()          // base; py::none() signals this is unowned memory.
+            );
+
+            // 2. Wrap raw outputs pointer as a view to a NumPy array without copying.
+            auto py_outputs = py::array_t<double>(
+                {no},               // shape
+                {sizeof(double)},   // strides
+                outputs,            // pointer
+                py::none()          // base; py::none() signals this is unowned memory.
+            );
+
+            // 3. Modify buffer flags to ensure Python treats py_outputs as writable.
+            py_outputs.mutable_unchecked<1>();
+
+            // 4. Call the Python update function
+            python_update_function(python_state_object, py_inputs, py_outputs);
+
+            // // 4. Verification: Print directly from the C++ raw pointer
+            // for (int i = 0; i < no; ++i) {
+            //     std::cout << "[Bridge C++] Output[" << i << "] = " << outputs[i] << std::endl;
+            // }
+
+        } catch (py::error_already_set &e) {
+            std::cerr << "Python Update Error: " << e.what() << std::endl;
+        }
+    }
+
+    // // NEW: Add a cleanup function to be called from Fortran before exit
+    // void finalize_python() {
+    //     try {
+    //         // 1. Delete the objects FIRST while the interpreter is alive
+    //         delete python_state_object;
+    //         delete python_update_function;
+    //
+    //         python_state_object = nullptr;
+    //         python_update_function = nullptr;
+    //
+    //         // 2. Now it is safe to kill the interpreter
+    //         delete guard;
+    //         guard = nullptr;
+    //
+    //     } catch (py::error_already_set &e) {
+    //         // Ignore errors during shutdown
+    //     }
+    // }
+
+}
+
+
+extern "C" {
+    // 1. Get the size of the serialized state so Fortran can allocate the buffer
+    int get_state_size() {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            // Serialize the global python_state_object to bytes
+            py::bytes serialized = pickle.attr("dumps")(python_state_object);
+            return static_cast<int>(py::len(serialized));
+        } catch (py::error_already_set &e) {
+            std::cerr << "Get State Size Error: " << e.what() << std::endl;
+            return -1;
+        }
+    }
+
+    // 2. Pack the Python dictionary into the Fortran-provided char buffer
+    void pack_state(char* buffer, int buffer_size) {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            py::bytes serialized = pickle.attr("dumps")(python_state_object);
+
+            // Convert py::bytes to a temporary string to access raw memory
+            std::string temp = serialized;
+            size_t copy_size = std::min((size_t)buffer_size, temp.size());
+
+            std::memcpy(buffer, temp.data(), copy_size);
+        } catch (py::error_already_set &e) {
+            std::cerr << "Pack State Error: " << e.what() << std::endl;
+        }
+    }
+
+    // 3. Unpack a Fortran-provided buffer back into the Python dictionary
+    void unpack_state(const char* buffer, int buffer_size) {
+        try {
+            py::module_ pickle = py::module_::import("pickle");
+            // Construct py::bytes directly from the raw char pointer
+            py::bytes data(buffer, (size_t)buffer_size);
+
+            // Reconstruct the object and update the global handle
+            python_state_object = pickle.attr("loads")(data);
+        } catch (py::error_already_set &e) {
+            std::cerr << "Unpack State Error: " << e.what() << std::endl;
+        }
+    }
+}
+
+// #include <pybind11/embed.h>
+// #include <pybind11/numpy.h>
+// #include <iostream>
+//
+// namespace py = pybind11;
+//
+// // Global objects to persist across simulation lifetime
+// static py::scoped_interpreter guard{}; // Start the interpreter and keep it alive
+// static py::object python_update_function;
+// static py::object python_state_object;
+//
+// extern "C" {
+//     void initialize_python(const char* module_name) {
+//         try {
+//
+//             py::module_ user_module = py::module_::import(module_name);
+//             python_update_function = user_module.attr("update");
+//             python_state_object = user_module.attr("initialize")();
+//
+//         } catch (py::error_already_set &e) {
+//             std::cerr << "Python Initialization Error: " << e.what() << std::endl;
+//         }
+//     }
+//
+//     void update_python(double* inputs, double* outputs, int ni, int no) {
+//         try {
+//
+//             // Wrap raw pointers in numpy arrays without copying
+//             auto py_inputs  = py::array_t<double>({ni}, {sizeof(double)}, inputs);
+//             auto py_outputs = py::array_t<double>({no}, {sizeof(double)}, outputs);
+//             // Call the Python update function with the state view
+//             python_update_function(python_state_object, py_inputs, py_outputs);
+//
+//             for (int i = 0; i < ni; ++i) {
+//                 std::cout << "Input[" << i << "] = " << inputs[i] << std::endl;
+//             }
+//             for (int i = 0; i < no; ++i) {
+//                 std::cout << "Output[" << i << "] = " << outputs[i] <<  std::endl;
+//             }
+//
+//         } catch (py::error_already_set &e) {
+//             std::cerr << "Python Update Error: " << e.what() << std::endl;
+//         }
+//     }
+// }
